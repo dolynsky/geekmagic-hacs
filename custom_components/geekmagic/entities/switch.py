@@ -14,9 +14,11 @@ from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 
 from ..const import (
     CONF_ENABLE_ANIMATIONS,
+    CONF_FAST_DISPLAY_UPDATES,
     CONF_SCREEN_CYCLE_INTERVAL,
     CONF_SEND_ALL_VIEWS,
     DEFAULT_ENABLE_ANIMATIONS,
+    MODEL_ULTRA,
 )
 from ..runtime import update_entry_options
 from .base import GeekMagicEntity
@@ -64,6 +66,8 @@ async def async_setup_entry(
         GeekMagicViewCyclingSwitch(coordinator),
         GeekMagicAnimationsSwitch(coordinator),
     ]
+    if coordinator.device.model == MODEL_ULTRA:
+        entities.append(GeekMagicFastUpdatesSwitch(coordinator))
     if coordinator.device.capabilities.supports_send_all_views:
         entities.append(GeekMagicSendAllViewsSwitch(coordinator))
 
@@ -239,6 +243,30 @@ class GeekMagicAnimationsSwitch(GeekMagicEntity, SwitchEntity):
             {CONF_ENABLE_ANIMATIONS: False},
         )
         _LOGGER.debug("Animated rendering disabled")
+
+
+class GeekMagicFastUpdatesSwitch(GeekMagicEntity, SwitchEntity):
+    """Opt in to Ultra firmware that redraws the selected JPEG on upload."""
+
+    _attr_name = "Fast Display Updates"
+    _attr_icon = "mdi:monitor-arrow-down"
+
+    def __init__(self, coordinator: GeekMagicCoordinator) -> None:
+        """Initialize the fast updates switch."""
+        super().__init__(coordinator, CONF_FAST_DISPLAY_UPDATES)
+
+    @property
+    def is_on(self) -> bool:
+        """Return whether the fast update path is enabled."""
+        return bool(self.coordinator.options.get(CONF_FAST_DISPLAY_UPDATES, False))
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Enable upload-only updates for an already selected dashboard."""
+        update_entry_options(self.hass, self.coordinator.entry, {CONF_FAST_DISPLAY_UPDATES: True})
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Restore the standard upload and selection sequence."""
+        update_entry_options(self.hass, self.coordinator.entry, {CONF_FAST_DISPLAY_UPDATES: False})
 
 
 class GeekMagicSendAllViewsSwitch(GeekMagicEntity, SwitchEntity):

@@ -26,6 +26,8 @@ SUPERSAMPLE_SCALE = 2
 # (16 frames) keeps the GIF small enough for the device to store and
 # decode smoothly.
 CONF_ENABLE_ANIMATIONS = "enable_animations"
+CONF_FAST_DISPLAY_UPDATES = "fast_display_updates"
+FAST_UPDATE_POLL_INTERVAL = 60  # seconds between full status and storage checks
 DEFAULT_ENABLE_ANIMATIONS = False
 ANIMATION_SECONDS = 1.6
 ANIMATION_FPS = 10

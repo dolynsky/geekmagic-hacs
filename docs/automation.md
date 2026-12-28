@@ -15,6 +15,7 @@ Entity IDs follow the device's name: a device named "Desk Display" gets `number.
 | `select.<device>_display` | Select | What the screen shows: one of the views assigned to the device (skipped ones included), or one of the firmware's built-in screens (clock, weather…). With View Cycling on, a built-in screen shows for one cycle interval, then the rotation resumes |
 | `number.<device>_brightness` | Number | Display brightness (0-100%) |
 | `switch.<device>_active` | Switch | Wake/sleep the display (see [below](#presence-based-sleepwake)) |
+| `switch.<device>_fast_display_updates` | Switch | Stock SmallTV Ultra only. Reuse the selected JPEG on compatible firmware (off by default). See [Fast display updates](#fast-display-updates). |
 | `switch.<device>_view_cycling` | Switch | Automatically rotate through the assigned views, stepping over [skipped](#showing-and-skipping-views) ones (off by default; turning it on starts at 30 s) |
 | `number.<device>_view_cycle_interval` | Number | Seconds between views when cycling (0-300 in 1 s steps, 0 = manual only). An interval shorter than the refresh interval also sets how often the display renders while cycling. The interval counts from the end of one upload, so each view stays up for the interval plus the time the next frame takes to render and upload (a couple of seconds) |
 | `switch.<device>_animations` | Switch | Render [animated widgets](html-widget.md#animated-widgets-opt-in) as GIFs (off by default) |
@@ -40,6 +41,25 @@ Entity IDs follow the device's name: a device named "Desk Display" gets `number.
 | `sensor.<device>_storage_used` | Sensor | Device storage usage percentage |
 | `sensor.<device>_storage_free` | Sensor | Free storage in kB |
 | `image.<device>_display_preview` | Image | The frame most recently sent to the display. With Send All Views on: every view, side by side |
+
+## Fast display updates
+
+On a stock SmallTV Ultra that redraws the selected image when it is overwritten,
+turn on **Fast Display Updates** to send changed JPEGs with a single upload.
+This was tested on Ultra-V9.0.55. The setting applies to scheduled updates and
+the **Refresh Display** button, so existing automations can keep using it.
+
+The first frame, recovery after disconnection, and format changes use the
+normal upload and selection sequence. The coordinator checks the theme and
+storage on the first update after a minute and renews the selection after
+five minutes. It also checks reachability before skipping a duplicate, even
+on button presses. A failed fast upload gets one normal retry if the device
+still responds. GIFs always use the standard sequence.
+
+The device does not report when its pixels have changed. If the preview
+changes but the physical screen stays on an old image, turn the switch off
+to resume normal selection on every upload. This option reduces requests
+per change. Each new JPEG still writes to flash.
 
 ## Flash memory writes
 

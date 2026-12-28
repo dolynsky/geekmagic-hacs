@@ -46,6 +46,35 @@ def mock_hass():
     return hass
 
 
+@pytest.mark.parametrize("model", ["ultra", "pro"])
+async def test_fast_display_updates_switch(hass, mock_coordinator, model):
+    """Only the Ultra exposes an opt-in, persisted fast update switch."""
+    from custom_components.geekmagic.entities.switch import async_setup_entry
+
+    entry = mock_coordinator.entry
+    entry.runtime_data = mock_coordinator
+    mock_coordinator.device.model = model
+    add_entities = MagicMock()
+    await async_setup_entry(hass, entry, add_entities)
+    entities = add_entities.call_args.args[0]
+    switches = [e for e in entities if e.name == "Fast Display Updates"]
+    if model != "ultra":
+        assert not switches
+        return
+    (switch,) = switches
+    assert switch.is_on is False
+    switch.hass = hass
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        update = MagicMock()
+        monkeypatch.setattr(hass.config_entries, "async_update_entry", update)
+        await switch.async_turn_on()
+        update.assert_called_once_with(entry, options={"fast_display_updates": True})
+        mock_coordinator.options["fast_display_updates"] = True
+        assert switch.is_on
+        await switch.async_turn_off()
+        update.assert_called_with(entry, options={"fast_display_updates": False})
+
+
 class TestDisplaySelectCoordinatorUpdate:
     """Tests for Display select entity _handle_coordinator_update behavior."""
 

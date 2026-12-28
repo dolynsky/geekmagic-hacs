@@ -21,6 +21,7 @@ from .const import (
     CONF_ASSIGNED_VIEWS,
     CONF_DISPLAY_ROTATION,
     CONF_ENABLE_ANIMATIONS,
+    CONF_FAST_DISPLAY_UPDATES,
     CONF_JPEG_QUALITY,
     CONF_LAYOUT,
     CONF_MANAGE_PRO_ALBUM,
@@ -37,8 +38,11 @@ from .const import (
     DEFAULT_REFRESH_INTERVAL,
     DEFAULT_SCREEN_CYCLE_INTERVAL,
     DOMAIN,
+    FAST_UPDATE_POLL_INTERVAL,
+    FORCED_REPUSH_INTERVAL,
     LAYOUT_GRID_2X2,
     MAX_IMAGE_SIZE,
+    MODEL_ULTRA,
     REBOOT_GRACE_SECONDS,
 )
 from .coordinator_state import (
@@ -166,6 +170,8 @@ class GeekMagicCoordinator(DataUpdateCoordinator):
 
         # Upload dedup (issue #96): pure state machine tracking last push & epoch.
         self._push_dedup = PushDeduplicator()
+        self._last_jpeg_selection: float | None = None
+        self._last_status_poll: float | None = None
         # Serializes frame pushes and device theme/mode switches so an in-flight
         # upload cannot finish after a built-in mode selection and switch the
         # device back to custom image mode (issue #344).
@@ -1044,6 +1050,63 @@ class GeekMagicCoordinator(DataUpdateCoordinator):
         """The hero widget for a notification's picture, if it has one."""
         return notification_image_widget(data)
 
+    async def _async_poll_device(self) -> bool:
+        """Poll status when due and report whether this cycle read device state."""
+        # A changed JPEG proves reachability via the upload itself. A duplicate
+        # still needs a live state read under the mode lock before we skip it.
+        if (
+            self._can_replace_jpeg()
+            and self._last_status_poll is not None
+            and time.monotonic() - self._last_status_poll < FAST_UPDATE_POLL_INTERVAL
+        ):
+            return False
+
+        # Poll device brightness on first update and every 10 minutes
+        now = time.monotonic()
+        if (
+            self._device_brightness is None
+            or now - self._last_brightness_poll >= self._brightness_poll_interval
+        ):
+            try:
+                self._device_brightness = await self.device.get_brightness()
+                self._last_brightness_poll = now
+                _LOGGER.debug("Polled device brightness: %d", self._device_brightness)
+            except Exception as e:
+                _LOGGER.debug("Failed to poll device brightness: %s", e)
+
+        # Fetch device state and storage info. A state read that succeeds
+        # THIS cycle is also what proves the device is still reachable
+        # when an unchanged frame is not re-uploaded.
+        state_read = False
+        try:
+            self._device_state = await self.device.get_state()
+            state_read = True
+            self._space_info = await self.device.get_space()
+            self._last_status_poll = now
+
+            # Sync display mode with device state on first poll
+            # If device is in a built-in theme, respect that
+            if self._device_state and self._device_state.theme is not None:
+                device_theme = self._device_state.theme
+                if (
+                    self.device.is_builtin_theme(device_theme)
+                    and self._display_mode == "custom"
+                    and not self._custom_display_requested
+                ):
+                    # Device is in built-in mode but we thought we were in custom
+                    # This can happen on startup - sync to device state
+                    _LOGGER.debug(
+                        "Syncing display mode from device: builtin (theme=%d)",
+                        device_theme,
+                    )
+                    self._display_mode = "builtin"
+                    self._builtin_theme = device_theme
+                    self._invalidate_push()
+        except Exception as e:
+            self._last_jpeg_selection = None
+            _LOGGER.debug("Failed to fetch device state: %s", e)
+        return state_read
+
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data and update display.
 
@@ -1153,48 +1216,7 @@ class GeekMagicCoordinator(DataUpdateCoordinator):
                         self._current_screen,
                     )
 
-            # Poll device brightness on first update and every 10 minutes
-            now = time.monotonic()
-            if (
-                self._device_brightness is None
-                or now - self._last_brightness_poll >= self._brightness_poll_interval
-            ):
-                try:
-                    self._device_brightness = await self.device.get_brightness()
-                    self._last_brightness_poll = now
-                    _LOGGER.debug("Polled device brightness: %d", self._device_brightness)
-                except Exception as e:
-                    _LOGGER.debug("Failed to poll device brightness: %s", e)
-
-            # Fetch device state and storage info. A state read that succeeds
-            # THIS cycle is also what proves the device is still reachable
-            # when an unchanged frame is not re-uploaded.
-            state_read = False
-            try:
-                self._device_state = await self.device.get_state()
-                state_read = True
-                self._space_info = await self.device.get_space()
-
-                # Sync display mode with device state on first poll
-                # If device is in a built-in theme, respect that
-                if self._device_state and self._device_state.theme is not None:
-                    device_theme = self._device_state.theme
-                    if (
-                        self.device.is_builtin_theme(device_theme)
-                        and self._display_mode == "custom"
-                        and not self._custom_display_requested
-                    ):
-                        # Device is in built-in mode but we thought we were in custom
-                        # This can happen on startup - sync to device state
-                        _LOGGER.debug(
-                            "Syncing display mode from device: builtin (theme=%d)",
-                            device_theme,
-                        )
-                        self._display_mode = "builtin"
-                        self._builtin_theme = device_theme
-                        self._invalidate_push()
-            except Exception as e:
-                _LOGGER.debug("Failed to fetch device state: %s", e)
+            state_read = await self._async_poll_device()
 
             # Skip rendering when in built-in mode
             # The device handles display in built-in modes (Clock, Weather, System Info)
@@ -1362,6 +1384,34 @@ class GeekMagicCoordinator(DataUpdateCoordinator):
     def _invalidate_push(self) -> None:
         """Make the next cycle push its frame even if it is unchanged."""
         self._push_dedup.invalidate()
+        self._last_jpeg_selection = None
+
+    def _fast_updates_enabled(self) -> bool:
+        """Only stock Ultra firmware with explicit opt-in may reuse a selection."""
+        return self.device.model == MODEL_ULTRA and bool(
+            self.options.get(CONF_FAST_DISPLAY_UPDATES)
+        )
+
+    def _can_replace_jpeg(self) -> bool:
+        """A successful full selection expires even under continuous traffic."""
+        return (
+            self._fast_updates_enabled()
+            and self._display_mode == "custom"
+            and not self._paused
+            and not self._device_offline
+            and self._last_push is not None
+            and self._last_jpeg_selection is not None
+            and time.monotonic() - self._last_jpeg_selection < FORCED_REPUSH_INTERVAL
+        )
+
+    def _reports_dashboard(self) -> bool:
+        """Some Ultra firmware reports only the theme and omits the image path."""
+        state = self._device_state
+        return (
+            state is not None
+            and self.device.is_custom_theme(state.theme)
+            and state.current_image in (None, "dashboard.jpg", "/image/dashboard.jpg")
+        )
 
     async def _async_push_frame(
         self,
@@ -1421,9 +1471,19 @@ class GeekMagicCoordinator(DataUpdateCoordinator):
                 manage_album,
                 str(self.device.model),
             )
+            fast_jpeg = self._fast_updates_enabled() and filename == "dashboard.jpg"
+            replace = fast_jpeg and self._can_replace_jpeg()
+            if replace and not state_read and self._last_push and self._last_push[0] == key:
+                self._device_state = await self.device.get_state()
+                state_read = True
+                if self._push_dedup.is_stale(expected_epoch) or self._paused:
+                    return False
+            if replace and state_read and not self._reports_dashboard():
+                replace = False
+
             if self._push_dedup.should_skip(
                 key,
-                state_read_ok=state_read,
+                state_read_ok=state_read and (not fast_jpeg or replace),
                 now=time.monotonic(),
                 epoch=expected_epoch,
                 in_builtin_theme=self._device_in_builtin_theme(),
@@ -1432,17 +1492,32 @@ class GeekMagicCoordinator(DataUpdateCoordinator):
                 return False
 
             epoch = self._push_dedup.begin_push()
-            await self.device.display_rendered_dashboard(
-                RenderedDashboardRequest(
-                    image_data=payload,
-                    filename=filename,
-                    allow_destructive_album_management=manage_album,
-                    try_menu_navigation=False,
-                    keep_prefix=VIEW_PREFIX if self._album.enabled else None,
+            if replace:
+                try:
+                    await self.device.upload(payload, filename)
+                except Exception as err:
+                    # Avoid a second upload timeout when the device is offline.
+                    # A reachable device gets one normal upload and reselection.
+                    self._last_jpeg_selection = None
+                    _LOGGER.debug("Fast upload failed, checking connection: %s", err)
+                    self._device_state = await self.device.get_state()
+                    if self._push_dedup.is_stale(epoch) or self._paused:
+                        return False
+                    replace = False
+            if not replace:
+                await self.device.display_rendered_dashboard(
+                    RenderedDashboardRequest(
+                        image_data=payload,
+                        filename=filename,
+                        allow_destructive_album_management=manage_album,
+                        try_menu_navigation=False,
+                        keep_prefix=VIEW_PREFIX if self._album.enabled else None,
+                    )
                 )
-            )
             self._album.dashboard_pushed(filename)
-            self._push_dedup.record_push(key, time.monotonic(), epoch)
+            now = time.monotonic()
+            if self._push_dedup.record_push(key, now, epoch) and not replace:
+                self._last_jpeg_selection = now if fast_jpeg else None
             return True
 
     def _device_in_builtin_theme(self) -> bool:
@@ -1805,18 +1880,14 @@ class GeekMagicCoordinator(DataUpdateCoordinator):
         async with self._device_mode_lock:
             leaving_builtin = self._display_mode == "builtin"
             self._custom_display_requested = True
-            # A manual refresh always re-pushes the frame, even if the theme
-            # switch below fails
-            self._invalidate_push()
-
-            # Ensure device is in custom image mode. Builtin mode is left
-            # only once the device took it: a theme switch that fails must
-            # not leave the coordinator rendering to a screen nobody sees
-            # (as in ``_async_leave_builtin_mode``).
-            await self.device.set_theme_custom()
-            if leaving_builtin:
-                _LOGGER.debug("Switching from builtin to custom mode")
-                self._display_mode = "custom"
+            # Keep the existing selection and dedup key for frequent automation
+            # presses. Cold starts and built-in mode still force a full refresh.
+            if not self._can_replace_jpeg():
+                self._invalidate_push()
+                await self.device.set_theme_custom()
+                if leaving_builtin:
+                    _LOGGER.debug("Switching from builtin to custom mode")
+                    self._display_mode = "custom"
 
         # A manual refresh bypasses the forecast and picture caches
         get_forecast_cache(self.hass).invalidate()

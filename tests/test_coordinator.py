@@ -2334,6 +2334,99 @@ class TestSkipUnchangedUploads:
             call.args[0].image_data for call in device.display_rendered_dashboard.await_args_list
         ]
 
+    @pytest.fixture
+    def fast_ultra(self, coordinator, device):
+        """A stock Ultra with upload-only updates explicitly enabled."""
+        device.model = "ultra"
+        device.upload = AsyncMock()
+        coordinator.options["fast_display_updates"] = True
+        return coordinator
+
+    async def test_fast_button_preserves_selection_and_preview(self, fast_ultra, device):
+        """A changed JPEG takes just one POST after the initial full setup."""
+        await self._cycle(fast_ultra)
+        await fast_ultra.async_refresh_display()
+        fast_ultra.async_request_refresh.assert_awaited_once()
+        device.set_theme_custom.assert_not_awaited()
+        result = await self._cycle(fast_ultra, b"new")
+        assert self._uploads(device) == [b"frame1"]
+        device.upload.assert_awaited_once_with(b"new", "dashboard.jpg")
+        assert device.get_state.await_count == device.get_space.await_count == 1
+        assert result["uploaded"] and fast_ultra.last_image == b"png:new"
+        assert fast_ultra.preview_just_updated
+
+    async def test_fast_identical_frame_checks_liveness_without_flash_write(
+        self, fast_ultra, device
+    ):
+        await self._cycle(fast_ultra)
+        await fast_ultra.async_refresh_display()
+        assert not (await self._cycle(fast_ultra))["uploaded"]
+        assert device.get_state.await_count == 2
+        device.upload.assert_not_awaited()
+        assert len(self._uploads(device)) == 1
+
+    async def test_fast_repair_on_changed_device_selection(self, fast_ultra, device):
+        await self._cycle(fast_ultra)
+        device.get_state.return_value = DeviceState(
+            theme=3, brightness=50, current_image="/image/other.jpg"
+        )
+        assert (await self._cycle(fast_ultra))["uploaded"]
+        assert len(self._uploads(device)) == 2
+
+    async def test_fast_failure_recovers_via_full_push(self, fast_ultra, device):
+        await self._cycle(fast_ultra)
+        device.upload.side_effect = TimeoutError
+        await self._cycle(fast_ultra, b"new")
+        device.upload.assert_awaited_once()
+        assert self._uploads(device) == [b"frame1", b"new"]
+        assert fast_ultra.last_image == b"png:new"
+
+    async def test_fast_offline_preserves_preview_and_recovers(self, fast_ultra, device):
+        await self._cycle(fast_ultra)
+        device.upload.side_effect = OSError
+        device.get_state.side_effect = OSError
+        device.display_rendered_dashboard.side_effect = OSError
+        with pytest.raises(UpdateFailed):
+            await self._cycle(fast_ultra, b"lost")
+        device.upload.assert_awaited_once()
+        assert fast_ultra.last_image == b"png:frame1"
+        assert not fast_ultra.preview_just_updated
+        device.get_state.side_effect = device.display_rendered_dashboard.side_effect = None
+        await self._cycle(fast_ultra, b"recovered")
+        assert self._uploads(device)[-1] == b"recovered"
+        assert fast_ultra.last_image == b"png:recovered"
+
+    async def test_fast_maintenance_and_periodic_reselection(self, fast_ultra, device):
+        with patch("custom_components.geekmagic.coordinator.time") as clock:
+            clock.monotonic.return_value = 1000
+            await self._cycle(fast_ultra)
+            clock.monotonic.return_value = 1061
+            await self._cycle(fast_ultra, b"second")
+            assert device.get_space.await_count == 2
+            device.upload.assert_awaited_once()
+            clock.monotonic.return_value = 1301
+            await self._cycle(fast_ultra, b"second")
+            assert self._uploads(device) == [b"frame1", b"second"]
+
+    async def test_fast_never_reuses_gif_or_invalidated_state(self, fast_ultra, device):
+        await self._cycle(fast_ultra)
+        await self._cycle(fast_ultra, b"gif", "dashboard.gif")
+        await self._cycle(fast_ultra, b"still")
+        fast_ultra._invalidate_push()
+        await self._cycle(fast_ultra, b"still")
+        assert self._uploads(device) == [b"frame1", b"gif", b"still", b"still"]
+        device.upload.assert_not_awaited()
+
+    @pytest.mark.parametrize(("model", "enabled"), [("pro", True), ("ultra", False)])
+    async def test_fast_requires_opt_in_and_ultra(self, coordinator, device, model, enabled):
+        coordinator.options["fast_display_updates"] = enabled
+        device.model = model
+        await self._cycle(coordinator)
+        await coordinator.async_refresh_display()
+        device.set_theme_custom.assert_awaited_once()
+        await self._cycle(coordinator, b"next")
+        assert self._uploads(device) == [b"frame1", b"next"]
+
     async def test_unchanged_frame_is_not_reuploaded(self, coordinator, device):
         """The second identical frame is skipped, and the cycle is a success."""
         await self._cycle(coordinator)
